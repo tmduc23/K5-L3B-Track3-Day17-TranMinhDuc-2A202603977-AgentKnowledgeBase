@@ -46,7 +46,68 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
     # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    lines = page["markdown"].splitlines()
+    title = page["title"]
+    path = []           # stack of (level, heading_text)
+    body_lines = []     # lines of the current section
+    chunks = []
+    idx = 0
+    in_code = 0
+
+    def flush():
+        # gói section thành chunk rồi lưu lại
+        nonlocal idx
+        body = "\n".join(body_lines).strip()
+        if not body:
+            return
+        breadcrumb = " > ".join([title] + [h for _, h in path])
+        text = breadcrumb + "\n\n" + body
+        if len(text) <= max_chars:
+            chunks.append(_chunk(page, idx, breadcrumb, text))
+            idx += 1
+        else:
+            # Split on blank lines into pieces of at most max_chars
+            paragraphs = re.split(r"\n\n+", body)
+            piece = ""
+            for para in paragraphs:
+                candidate = (piece + "\n\n" + para).strip() if piece else para
+                if len(breadcrumb) + 2 + len(candidate) > max_chars and piece:
+                    chunks.append(_chunk(page, idx, breadcrumb, breadcrumb + "\n\n" + piece))
+                    idx += 1
+                    piece = para
+                else:
+                    piece = candidate
+            if piece.strip():
+                chunks.append(_chunk(page, idx, breadcrumb, breadcrumb + "\n\n" + piece))
+                idx += 1
+
+    for line in lines:
+        if _FENCE.match(line):
+            in_code = not in_code
+
+        if not in_code:
+            m = _HEADING.match(line)
+            if m:
+                level = len(m.group(1))  # số dấu #
+                text = m.group(2).strip()
+
+                flush()
+                body_lines = []
+
+                if level == 1:
+                    # H1 = page title, reset path
+                    path = []
+                else:
+                    # pop mọi head heading cùng cấp hoặc sâu hơn
+                    while path and path[-1][0] >= level:
+                        path.pop()
+                    path.append((level, text))
+                continue
+
+        body_lines.append(line)
+
+    flush()     # section cuối cùng, gom body -> tạo chunk với breadcrumb
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

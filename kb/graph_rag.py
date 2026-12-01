@@ -44,8 +44,44 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q_canon = canon(question)
+    found = []
+
+    # 1. Match entity/symbol labels in the question (longest first)
+    candidates = []
+    for n, d in g.nodes(data=True):
+        if d.get("type") in ("Symbol", "Feature", "Method", "Option", "Event",
+                              "Library", "Mode", "Component", "Value"):
+            label = canon(d.get("label", ""))
+            if label:
+                candidates.append((label, n))
+
+    # Sort by label length descending (match longest first)
+    candidates.sort(key=lambda x: -len(x[0]))
+
+    matched_spans = []
+    for label, node in candidates:
+        # Single-word labels must be >= 4 chars to avoid noise
+        if " " not in label and len(label) < 4:
+            continue
+        # Whole word match
+        pattern = r"\b" + re.escape(label) + r"\b"
+        if re.search(pattern, q_canon):
+            # Check no overlap with already matched spans
+            m = re.search(pattern, q_canon)
+            span = (m.start(), m.end())
+            if not any(s <= span[0] < e or s < span[1] <= e for s, e in matched_spans):
+                found.append(node)
+                matched_spans.append(span)
+
+    # 2. BM25 page seeds
+    hits = get_retriever().search(question, k_pages)
+    for h in hits:
+        pid = f"page:{h['slug']}"
+        if pid in g and pid not in found:
+            found.append(pid)
+
+    return list(dict.fromkeys(found))  # dedupe, preserve order
 
 
 # --------------------------------------------------------------------------- expand
@@ -56,7 +92,42 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
     # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    visited = set()
+    edge_list = []
+    seen_edges = set()
+    queue = deque()
+
+    seed_set = set(start)
+    for s in start:
+        if s in g:
+            visited.add(s)
+            queue.append((s, 0))
+
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= hops:
+            continue
+        # Don't expand through hubs (unless it's a seed)
+        if node not in seed_set and g.degree(node) > HUB_DEGREE:
+            continue
+
+        # Both directions
+        all_edges = list(g.out_edges(node, data=True)) + list(g.in_edges(node, data=True))
+        for u, v, d in all_edges:
+            if d.get("relation") in SKIP_RELATIONS:
+                continue
+            edge_key = (u, v, id(d))
+            if edge_key in seen_edges:
+                continue
+            seen_edges.add(edge_key)
+            edge_list.append((u, v, d))
+
+            neighbor = v if u == node else u
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append((neighbor, depth + 1))
+
+    return visited, edge_list
 
 
 # --------------------------------------------------------------------------- textualize
@@ -78,8 +149,63 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       Format passages as "[slug] text" so generate() can cite them.
     """
     # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_tokens = set(tokenize(question))
 
+    # 1. Filter + rank facts
+    keep_layers = {"llm"}
+    keep_rels = {"RELATED", "LINKS_TO", "MENTIONS"}
+    facts = []
+    for u, v, d in edges:
+        if d.get("layer") in keep_layers or d.get("relation") in keep_rels:
+            score = _edge_score(d, q_tokens, g, u, v)
+            facts.append((score, u, v, d))
+
+    facts.sort(key=lambda x: -x[0])
+    facts = facts[:MAX_FACTS]
+
+    # Format fact lines
+    fact_lines = []
+    page_mentions = {}  # slug -> count
+    for _, u, v, d in facts:
+        src = d.get("source", "")
+        ev = d.get("evidence", "")
+        line = f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}"
+        if ev:
+            line += f'  [{src}] "{ev}"'
+        elif src:
+            line += f"  [{src}]"
+        fact_lines.append(line)
+        # Count page mentions for ranking
+        if src and not src.startswith("derived"):
+            page_mentions[src] = page_mentions.get(src, 0) + 1
+
+    # 2. Passages: top pages by fact citation count
+    # Also add page nodes from the subgraph
+    for n in nodes:
+        if n.startswith("page:"):
+            slug = n[5:]
+            if slug not in page_mentions:
+                page_mentions[slug] = 0
+
+    top_pages = sorted(page_mentions, key=lambda s: -page_mentions[s])[:MAX_PAGES]
+
+    # Best BM25 chunk from each page
+    retriever = get_retriever()
+    passages = []
+    for slug in top_pages:
+        # Search for question, filter to this page's chunks
+        all_hits = retriever.search(question, 20)
+        page_hits = [h for h in all_hits if h["slug"] == slug]
+        if page_hits:
+            passages.append(f"[{slug}] {page_hits[0]['text']}")
+        else:
+            passages.append(f"[{slug}]")
+
+    text = "## Facts from knowledge graph\n" + "\n".join(fact_lines)
+    if passages:
+        text += "\n\n## Passages\n" + "\n\n".join(passages)
+
+    return text, top_pages
 
 # --------------------------------------------------------------------------- answer
 def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
